@@ -1,11 +1,9 @@
 package tsuki.site.id.nsfw
 
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
-import okhttp3.HttpUrl.Companion.toHttpUrl
-import org.jsoup.nodes.Document
 import tsuki.MangaLoaderContext
 import tsuki.MangaSourceParser
+import tsuki.parsers.MangaThemesia
+
 import tsuki.model.ContentType
 import tsuki.model.Manga
 import tsuki.model.MangaChapter
@@ -14,11 +12,16 @@ import tsuki.model.MangaParserSource
 import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
-import tsuki.parsers.MangaThemesia
+
 import tsuki.util.mapNotNullToSet
 import tsuki.util.parseHtml
 import tsuki.util.toAbsoluteUrl
 import tsuki.util.urlEncoded
+
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import org.jsoup.nodes.Document
 import java.text.SimpleDateFormat
 import java.util.Locale
 
@@ -60,11 +63,11 @@ internal class Luvyaa(context: MangaLoaderContext) :
 
         val v6Authors = doc.select(
             ".meta-item:has(> .meta-label:matchesOwn(^Author$)) .meta-pill, " +
-                ".meta-item:has(> .meta-label:matchesOwn(^Artist$)) .meta-pill",
+                    ".meta-item:has(> .meta-label:matchesOwn(^Artist$)) .meta-pill",
         ).mapNotNull { it.text().cleanAuthor() }.toSet()
 
         val authors = v6Authors.ifEmpty {
-            if (hasTable && table != null) {
+            if (hasTable) {
                 listOfNotNull(
                     table.selectFirst("tr:has(td:contains(Author)) td:last-child")?.text().cleanAuthor(),
                     table.selectFirst("tr:has(td:contains(Artist)) td:last-child")?.text().cleanAuthor(),
@@ -83,7 +86,7 @@ internal class Luvyaa(context: MangaLoaderContext) :
             }
 
         val statusText = doc.selectFirst(".kh-status .status-text")?.text()?.takeIf { it.isNotBlank() }
-            ?: if (hasTable && table != null) {
+            ?: if (hasTable) {
                 table.selectFirst("tr:has(td:contains(Status)) td:last-child")?.text()
             } else {
                 doc.select(".imptdt:contains(Status) i, .tsinfo .imptdt:contains(Status) a, .fmed b:contains(Status)+span span")
@@ -140,8 +143,8 @@ internal class Luvyaa(context: MangaLoaderContext) :
         if (trimmed.isBlank()) return null
         return trimmed.takeUnless {
             it.equals("n/a", ignoreCase = true) ||
-                it.equals("updating", ignoreCase = true) ||
-                it == "-"
+                    it.equals("updating", ignoreCase = true) ||
+                    it == "-"
         }
     }
 

@@ -4,6 +4,7 @@ import tsuki.MangaLoaderContext
 import tsuki.config.ConfigKey
 import tsuki.core.PagedMangaParser
 import tsuki.exception.ParseException
+
 import tsuki.model.ContentRating
 import tsuki.model.ContentType
 import tsuki.model.Manga
@@ -17,10 +18,12 @@ import tsuki.model.MangaState
 import tsuki.model.MangaTag
 import tsuki.model.RATING_UNKNOWN
 import tsuki.model.SortOrder
+
 import tsuki.network.CloudFlareHelper
 import tsuki.network.OkHttpWebClient
 import tsuki.network.UserAgents
 import tsuki.network.WebClient
+
 import tsuki.util.LinkResolver
 import tsuki.util.generateUid
 import tsuki.util.oneOrThrowIfMany
@@ -76,7 +79,7 @@ internal object DoujinDesuDns : Dns {
 
     override fun lookup(hostname: String): List<InetAddress> {
         val isTarget = hostname.endsWith("desu.xxx") || hostname == "desu.xxx" ||
-            hostname.endsWith("desu.pics") || hostname == "desu.pics"
+                hostname.endsWith("desu.pics") || hostname == "desu.pics"
         if (!isTarget) {
             return Dns.SYSTEM.lookup(hostname)
         }
@@ -310,7 +313,7 @@ internal abstract class DoujinDesuParser(
             webClient.httpGet("https://$domain/", getRequestHeaders()).close()
         }
     }
-    
+
     private val excludePrefix = "xtype:"
     private val allTypes = listOf(ContentType.MANGA, ContentType.DOUJINSHI, ContentType.MANHWA)
 

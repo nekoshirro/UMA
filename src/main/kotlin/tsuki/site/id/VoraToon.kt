@@ -23,13 +23,13 @@ import tsuki.util.FlightPage
 import tsuki.util.NextJsData
 import tsuki.util.await
 import tsuki.util.generateUid
-import tsuki.util.getTurnstileToken
 import tsuki.util.oneOrThrowIfMany
 import tsuki.util.parseRaw
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.Headers
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
@@ -39,18 +39,21 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import org.jsoup.Jsoup
+import tsuki.util.getTurnstileToken
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.time.OffsetDateTime
 import java.util.EnumSet
 import java.util.Locale
+import kotlin.time.Duration.Companion.milliseconds
 
 @MangaSourceParser("VORATOON", "VoraToon", "id")
 internal class VoraToon(context: MangaLoaderContext) :
     PagedMangaParser(context, MangaParserSource.VORATOON, 30) {
 
-    override val configKeyDomain = ConfigKey.Domain("13.voratoon.com", "voratoon.co")
+    override val configKeyDomain = ConfigKey.Domain("voratoon.co")
 
     private val siteDomain: String
         get() = when {
@@ -93,7 +96,7 @@ internal class VoraToon(context: MangaLoaderContext) :
         .set("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
         .set("sec-fetch-site", "same-origin")
         .build()
-    
+
     private fun rscRequestHeaders(): Headers = getRequestHeaders().newBuilder()
         .set("Accept", "text/x-component")
         .set("RSC", "1")
@@ -163,7 +166,6 @@ internal class VoraToon(context: MangaLoaderContext) :
             emptySet()
         }
     }
-
 
     override suspend fun getListPage(page: Int, order: SortOrder, filter: MangaListFilter): List<Manga> {
         val url = "https://$siteDomain/browse".let { base ->
@@ -410,10 +412,9 @@ internal class VoraToon(context: MangaLoaderContext) :
         try {
             val pages = fetchChapterPages(chapterUrl)
             if (pages.isNotEmpty()) return pages
-        } catch (e: Throwable) {
-            if (e is ParseException || e is CancellationException || e.javaClass.simpleName == "InteractiveActionRequiredException") {
-                throw e
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
         }
 
         val legacyId = storedChapter.toLongOrNull()
@@ -442,14 +443,14 @@ internal class VoraToon(context: MangaLoaderContext) :
                         }
                     }
                     if (legacyNumber != null) {
-                        val legacyUrl = "https://$siteDomain/series/$slug/chapter/$legacyNumber"
                         try {
-                            val pages = fetchChapterPages(legacyUrl)
+                            val pages = fetchChapterPages(
+                                "https://$siteDomain/series/$slug/chapter/$legacyNumber",
+                            )
                             if (pages.isNotEmpty()) return pages
-                        } catch (e: Throwable) {
-                            if (e is ParseException || e is CancellationException || e.javaClass.simpleName == "InteractiveActionRequiredException") {
-                                throw e
-                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Throwable) {
                         }
                     }
                 }
@@ -459,13 +460,12 @@ internal class VoraToon(context: MangaLoaderContext) :
         try {
             val rscPages = fetchPagesFromRsc(chapterUrl)
             if (rscPages.isNotEmpty()) return rscPages
-        } catch (e: Throwable) {
-            if (e is ParseException || e is CancellationException || e.javaClass.simpleName == "InteractiveActionRequiredException") {
-                throw e
-            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
         }
 
-        return emptyList()
+        return fetchPagesFromWebView(chapterUrl)
     }
 
     @Volatile
@@ -575,18 +575,6 @@ internal class VoraToon(context: MangaLoaderContext) :
         return DEFAULT_UNLOCK_ACTION_ID
     }
 
-    private fun requestCloudflareVerification(url: String, cause: Throwable? = null): Nothing {
-        try {
-            context.requestBrowserAction(this, url)
-        } catch (e: UnsupportedOperationException) {
-            throw ParseException(
-                "Verifikasi Cloudflare diperlukan untuk Voratoon. Buka di WebView lalu coba lagi.",
-                url,
-                cause ?: e,
-            )
-        }
-    }
-
     private suspend fun unlockPages(
         chapterUrl: String,
         ticket: String,
@@ -594,46 +582,24 @@ internal class VoraToon(context: MangaLoaderContext) :
     ): List<MangaPage>? {
         val actionId = resolveUnlockActionId(html)
 
-        // 1. First attempt: call unlockChapterPages without Turnstile token
-        val firstResponse = callUnlockAction(chapterUrl, actionId, ticket, null)
-        val firstPages = parseActionImages(firstResponse)
-        if (!firstPages.isNullOrEmpty()) {
-            return firstPages
-        }
+        callUnlockAction(chapterUrl, actionId, ticket, null)
+            ?.let(::parseActionImages)
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
 
-        val isChallenge = firstResponse?.contains("\"challenge\"") == true ||
-                firstResponse?.contains("\"ok\":false") == true
-        if (!isChallenge) {
-            return null
-        }
-
-        // 2. Solve Cloudflare Turnstile headlessly (with short timeout so interactive challenges fall back promptly)
         val turnstileToken = runCatching {
             getTurnstileToken(
                 context = context,
                 url = chapterUrl,
                 siteKey = TURNSTILE_SITE_KEY,
                 action = "reader",
-                timeoutMs = 6_000L,
+                timeoutMs = 45_000L,
             )
-        }.getOrNull()
+        }.getOrNull() ?: return null
 
-        if (turnstileToken.isNullOrBlank()) {
-            requestCloudflareVerification(chapterUrl)
-        }
-
-        // 3. Second attempt with Turnstile token
-        val secondResponse = callUnlockAction(chapterUrl, actionId, ticket, turnstileToken)
-        val secondPages = parseActionImages(secondResponse)
-        if (!secondPages.isNullOrEmpty()) {
-            return secondPages
-        }
-
-        if (secondResponse?.contains("\"ok\":false") == true || secondResponse?.contains("\"challenge\"") == true) {
-            requestCloudflareVerification(chapterUrl)
-        }
-
-        return null
+        return callUnlockAction(chapterUrl, actionId, ticket, turnstileToken)
+            ?.let(::parseActionImages)
+            ?.takeIf { it.isNotEmpty() }
     }
 
     private suspend fun callUnlockAction(
@@ -675,7 +641,6 @@ internal class VoraToon(context: MangaLoaderContext) :
     private fun parseActionImages(responseBody: String?): List<MangaPage>? {
         if (responseBody.isNullOrBlank()) return null
 
-        // Try parsing JSON objects from flight rows
         for (line in responseBody.lineSequence()) {
             val trimmed = line.trim()
             val colon = trimmed.indexOf(':')
@@ -708,7 +673,6 @@ internal class VoraToon(context: MangaLoaderContext) :
             }
         }
 
-        // Try parsing via NextJsData.extractRscPayloads
         val payloads = runCatching { NextJsData.extractRscPayloads(responseBody) }.getOrNull()
         if (!payloads.isNullOrEmpty()) {
             val obj = NextJsData.findObjectInPayloads(payloads, "images")
@@ -721,7 +685,6 @@ internal class VoraToon(context: MangaLoaderContext) :
             }
         }
 
-        // Fallback: check any array in flight body for image URLs
         for (line in responseBody.lineSequence()) {
             val colon = line.indexOf(':')
             if (colon in 0..5) {
@@ -739,6 +702,67 @@ internal class VoraToon(context: MangaLoaderContext) :
         }
 
         return null
+    }
+
+    private suspend fun fetchPagesFromWebView(chapterUrl: String): List<MangaPage> {
+        val script = """
+            (() => new Promise(resolve => {
+                const started = Date.now();
+                const check = () => {
+                    const imgs = Array.from(document.querySelectorAll('img[data-chapter-page], [data-reader-chapter-id] img'))
+                        .map(img => img.getAttribute('data-chapter-page') || img.src)
+                        .filter(src => src && (src.startsWith('http://') || src.startsWith('https://')));
+                    if (imgs.length > 0) {
+                        resolve(JSON.stringify(Array.from(new Set(imgs))));
+                    } else if (Date.now() - started > 25000) {
+                        resolve("");
+                    } else {
+                        setTimeout(check, 250);
+                    }
+                };
+                check();
+            }))();
+        """.trimIndent()
+
+        val output = try {
+            withTimeoutOrNull(35_000L.milliseconds) {
+                context.evaluateJs(chapterUrl, script)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+
+        parseJsImageList(output)?.takeIf { it.isNotEmpty() }?.let { urls ->
+            return urls.map(::makePage)
+        }
+
+        try {
+            context.requestBrowserAction(this, chapterUrl)
+        } catch (_: UnsupportedOperationException) {
+        }
+        throw ParseException(
+            "Selesaikan verifikasi Cloudflare di browser, lalu coba lagi: $chapterUrl",
+            chapterUrl,
+        )
+    }
+
+    private fun parseJsImageList(output: String?): List<String>? {
+        if (output == null) return null
+        val trimmed = output.trim()
+        if (trimmed.isEmpty() || trimmed == "null" || trimmed == "undefined") return null
+
+        return runCatching {
+            val value = JSONTokener(trimmed).nextValue()
+            val arr = when (value) {
+                is JSONArray -> value
+                is String -> JSONArray(value)
+                else -> return@runCatching null
+            }
+            (0 until arr.length())
+                .mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }
+        }.getOrNull()
     }
 
     private fun extractPagesFromChapterObj(chapterObj: JSONObject?): List<MangaPage>? {
